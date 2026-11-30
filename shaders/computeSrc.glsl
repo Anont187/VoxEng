@@ -78,11 +78,31 @@ vec3 getRayDir(int r, float jitter) {
 vec3 sampleUpperCascade(int upperC, vec3 wp) {
 	uint giVoxels = uint(uGiDim * uGiDim * uGiDim);
 
-	vec3 p = clamp((wp - vec3(giOrigins[upperC])) / giVoxelSizes[upperC], vec3(0.0), vec3(float(uGiDim - 1)));
+	vec3 p = (wp - vec3(giOrigins[upperC])) / giVoxelSizes[upperC] - vec3(0.5);
 
-	uint idx = uint(upperC) * giVoxels + voxelIndex(ivec3(floor(p)));
+	p = clamp(p, vec3(0.0), vec3(float(uGiDim - 1)));
 
-	return unpackUnorm4x8(giOutput[idx]).rgb;
+	ivec3 b = ivec3(floor(p));
+    ivec3 h = min(b + ivec3(1), ivec3(uGiDim - 1));
+
+    vec3 f = fract(p);
+
+    uint base = uint(upperC) * giVoxels;
+
+    vec3 v000 = unpackUnorm4x8(giOutput[base + voxelIndex(ivec3(b.x, b.y, b.z))]).rgb;
+    vec3 v100 = unpackUnorm4x8(giOutput[base + voxelIndex(ivec3(h.x, b.y, b.z))]).rgb;
+    vec3 v010 = unpackUnorm4x8(giOutput[base + voxelIndex(ivec3(b.x, h.y, b.z))]).rgb;
+    vec3 v110 = unpackUnorm4x8(giOutput[base + voxelIndex(ivec3(h.x, h.y, b.z))]).rgb;
+    vec3 v001 = unpackUnorm4x8(giOutput[base + voxelIndex(ivec3(b.x, b.y, h.z))]).rgb;
+    vec3 v101 = unpackUnorm4x8(giOutput[base + voxelIndex(ivec3(h.x, b.y, h.z))]).rgb;
+    vec3 v011 = unpackUnorm4x8(giOutput[base + voxelIndex(ivec3(b.x, h.y, h.z))]).rgb;
+    vec3 v111 = unpackUnorm4x8(giOutput[base + voxelIndex(ivec3(h.x, h.y, h.z))]).rgb;
+    vec3 x00 = mix(v000, v100, f.x);
+    vec3 x10 = mix(v010, v110, f.x);
+    vec3 x01 = mix(v001, v101, f.x);
+    vec3 x11 = mix(v011, v111, f.x);
+
+    return mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
 }
 
 void main() {
@@ -126,26 +146,26 @@ void main() {
     	return;
 	}
 
-	bool hasNearbySolid = false;
+	// bool hasNearbySolid = false;
 
-	for (int z = -1; z <= 1 && !hasNearbySolid; z++) {
-		for (int y = -1; y <= 1 && !hasNearbySolid; y++) {
-			for (int x = -1; x <= 1; x++) {
-				ivec3 np = p + ivec3(x, y, z);
-				if (insideGrid(np) && voxelType[cOffset + voxelIndex(np)] != 0u) {
-					hasNearbySolid = true;
-					break;
-				}
-			}
-		}
-	}
+	// for (int z = -1; z <= 1 && !hasNearbySolid; z++) {
+	// 	for (int y = -1; y <= 1 && !hasNearbySolid; y++) {
+	// 		for (int x = -1; x <= 1; x++) {
+	// 			ivec3 np = p + ivec3(x, y, z);
+	// 			if (insideGrid(np) && voxelType[cOffset + voxelIndex(np)] != 0u) {
+	// 				hasNearbySolid = true;
+	// 				break;
+	// 			}
+	// 		}
+	// 	}
+	// }
 
-	if (!hasNearbySolid) {
-		giHistory[gIdx] = vec4(0.0);
-		giOutput[gIdx] = 0u;
+	// if (!hasNearbySolid) {
+	// 	giHistory[gIdx] = vec4(0.0);
+	// 	giOutput[gIdx] = 0u;
 
-		return;
-	}
+	// 	return;
+	// }
 
 	float tStart = (uCascadeIndex == 0) ? 0.6 : (uCascadeIndex == 1) ? 4.0 : 10.0;
 	float tEnd = (uCascadeIndex == 0) ? 4.0 : (uCascadeIndex == 1) ? 10.0 : 20.0;

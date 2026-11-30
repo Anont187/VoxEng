@@ -98,7 +98,7 @@ uniform vec2 uInternalTexelSize;
 uniform int uGgtuEnabled;
 uniform float uMotionBlurScale;
 uniform float uFogDensity;
-uniform vec3 uSunShadowDir;
+uniform vec3 uShadowSunDir;
 
 const int brickSize = 8;
 const int cascadeDims[3] = int[3](32, 16, 8);
@@ -640,8 +640,6 @@ float hgPhase(float cosTheta, float g) {
     return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cosTheta, 0.001), 1.5));
 }
 
-
-
 vec3 bloomThreshold(vec3 c) {
 	float brightness = max(c.r, max(c.g, c.b));
 	float knee = 0.25;
@@ -667,7 +665,8 @@ vec3 computeVolumetricSunRays(vec2 uv, vec2 fragCoord) {
     float sunH = sunDir.y;
     if (sunH < -0.12) return vec3(0.0);
 
-    float depth = texture(uSceneDepth,uv).r;
+    float depth = texelFetch(uSceneDepth, ivec2(fragCoord), 0).r;
+    if (depth >= 0.9999) return vec3(0.0);
 
     bool isSky = depth >= 0.9999;
 
@@ -678,10 +677,10 @@ vec3 computeVolumetricSunRays(vec2 uv, vec2 fragCoord) {
 
     vec3 rd = rayVec / max(dist, 1e-4);
 
-    float maxDist = isSky ? 48.0 : min(dist, 80.0);
+    float maxDist = min(dist, 48.0);
     float jitter = fract(ign(fragCoord) + float(uFrameIndex) * 0.6180339);
 
-    const int steps1 = 10;
+    const int steps1 = 4;
 
     float stepSize = maxDist / float(steps1);
 
@@ -694,20 +693,13 @@ vec3 computeVolumetricSunRays(vec2 uv, vec2 fragCoord) {
 
         vec3 samplePos = camPos + rd * t;
 
-        float heightDensity = exp(-max(samplePos.t - 28.0, 0.0) * 0.035);
+        float heightDensity = exp(-max(samplePos.y - 28.0, 0.0) * 0.035);
 
-        bool inShadow = false;
+        vec3 sn;
+        vec3 shp;
+        vec3 sunN = normalize(uShadowSunDir);
 
-        for (int s = 1; s <= 4; s++) {
-            vec3 shadowPos = samplePos + sunDir * (float(s) * 8.0);
-
-            ivec3 bv = (ivec3(floor(shadowPos)) >> 3) - brickOrigin;
-            if (rmBrickOccupied(bv)) {
-                inShadow = true;
-
-                break;
-            }
-        }
+        bool inShadow = rmDda(samplePos + sunN * 0.05, sunN, 32.0, sn, shp);
 
         if (!inShadow) {
             transmittance += heightDensity * stepSize;
@@ -715,14 +707,14 @@ vec3 computeVolumetricSunRays(vec2 uv, vec2 fragCoord) {
     }
 
     float cosTheta = dot(rd, normalize(sunDir));
-    float phase = clamp(hgPhase(cosTheta, 0.82), 0.0, 1.35);
+    float phase = clamp(hgPhase(cosTheta, 0.45) * 2.5, 0.0, 1.5);
 
     vec3 normalizedSun = uSunColor / max(max(uSunColor.r, max(uSunColor.g, uSunColor.b)), 1.0);
 
     float elevationFade = smoothstep(-0.12, 0.08, sunH);
     float skyAtten = isSky? 0.35 : 1.0;
 
-    return normalizedSun * (transmittance * 0.0045) * phase * elevationFade * skyAtten;
+    return normalizedSun * (transmittance * 0.012) * phase * elevationFade * skyAtten;
 }
 
 vec3 colorGrade(vec3 c, float sunH) {
@@ -739,7 +731,7 @@ vec3 colorGrade(vec3 c, float sunH) {
     float maxChannel = max(c.r, max(c.g, c.b));
     float minChannel = min(c.r, min(c.g, c.b));
     float sat = maxChannel - minChannel;
-    float vibrance = 0.22 * (1.0 - sat);
+    float vibrance = 0.10 * (1.0 - sat);
 
     c = mix(vec3(luma), c, 1.0 + vibrance);
     c = clamp(c, 0.0, 1.0);
@@ -775,7 +767,10 @@ float giCoverage(int c, vec3 wp) {
 }
 
 vec3 giSampleCascade(int c, vec3 wp) {
-    vec3 p = clamp((wp - vec3(giOrigins[c])) / max(giVoxelSizes[c], 1e-3), vec3(0.0), vec3(float(uGiDim - 1)));
+    vec3 p = (wp - vec3(giOrigins[c])) / max(giVoxelSizes[c], 1e-3) - vec3(0.5);
+
+    p = clamp(p, vec3(0.0), vec3(float(uGiDim - 1)));
+
     vec3 pf = floor(p);
 
     ivec3 b = ivec3(pf);
@@ -803,29 +798,18 @@ vec3 giSampleCascade(int c, vec3 wp) {
 }
 
 vec3 giSample(vec3 wp) {
-    float d = length(wp - camPos);
-    if (d < 24.0) {
-        return giSampleCascade(0, wp);
-    }
-
-    if (d < 32.0) {
-        vec3 l0 = giSampleCascade(0, wp);
-        vec3 l1 = giSampleCascade(1, wp);
-
-        return mix(l0, l1, smoothstep(24.0, 32.0, d));
-    }
-    
-    if (d < 56.0) {
-        return giSampleCascade(1, wp);
-    }
-    
+    vec3 l0 = giSampleCascade(0, wp);
     vec3 l1 = giSampleCascade(1, wp);
-    vec3 l2 = giSampleCascade(2, wp) * giCoverage(2, wp);
-    if (d < 72.0) {
-        return mix(l1, l2, smoothstep(56.0, 72.0, d));
-    }
-    
-    return l2;
+    vec3 l2 = giSampleCascade(2, wp);
+
+    float w0 = giCoverage(0, wp);
+    float w1 = giCoverage(1, wp);
+    float w2 = giCoverage(2, wp);
+
+    vec3 farLight = l2 * w2;
+    vec3 midLight = mix(farLight, l1, w1);
+
+    return mix(midLight, l0, w0);
 }
 
 vec3 rgbToYCoCg(vec3 c) {
@@ -844,35 +828,13 @@ vec3 yCoCgToRgb(vec3 ycc) {
     );
 }
 
-vec3 applyMotionBlur(sampler2D tex, vec2 uv, vec2 velocity) {
-    float speed = length(velocity);
-    if (speed < 0.0015 || uMotionBlurScale <= 0.01) {
-        return texture(tex, uv).rgb;
-    }
-
-    vec2 blurVec = velocity * uMotionBlurScale;
-
-    float maxLen = 0.035;
-    if (length(blurVec) > maxLen) {
-        blurVec = normalize(blurVec) * maxLen;
-    }
-
-    vec3 sum = texture(tex, uv).rgb;
-
-    sum += texture(tex, clamp(uv - blurVec * 0.33, 0.001, 0.999)).rgb;
-    sum += texture(tex, clamp(uv - blurVec * 0.66, 0.001, 0.999)).rgb;
-    sum += texture(tex, clamp(uv - blurVec * 1.00, 0.001, 0.999)).rgb;
-
-    return sum * 0.25;
-}
-
 vec3 measuUpscale(sampler2D tex, vec2 uv) {
     vec2 t = uInternalTexelSize;
+    vec2 texSize = 1.0 / t;
+    vec2 snappedUv = (floor(uv * texSize) + 0.5) * t;
+    vec3 sharpCenter = texture(tex, snappedUv).rgb;
     if (uGgtuEnabled == 0) {
-        vec2 texSize = 1.0 / t;
-        vec2 snappedUv = (floor(uv * texSize) + 0.5) * t;
-
-        return texture(tex, snappedUv).rgb;
+        return sharpCenter;
     }
 
     vec3 c = texture(tex, uv).rgb;
@@ -880,45 +842,60 @@ vec3 measuUpscale(sampler2D tex, vec2 uv) {
     vec3 s = texture(tex, uv + vec2(0.0, -t.y)).rgb;
     vec3 e = texture(tex, uv + vec2(t.x, 0.0)).rgb;
     vec3 w = texture(tex, uv + vec2(-t.x, 0.0)).rgb;
-    vec3 nw = texture(tex, uv + vec2(-t.x, t.y)).rgb;
-    vec3 ne = texture(tex, uv + vec2(t.x, t.y)).rgb;
-    vec3 sw = texture(tex, uv + vec2(-t.x, -t.y)).rgb;
-    vec3 se = texture(tex, uv + vec2(t.x, -t.y)).rgb;
-
     vec3 lumaW = vec3(0.2126, 0.7152, 0.0722);
-
+    
     float lC = dot(c, lumaW);
-    float lN = dot(n, lumaW); 
-    float lS = dot(s, lumaW); 
+    float lN = dot(n, lumaW);
+    float lS = dot(s, lumaW);
     float lE = dot(e, lumaW);
     float lW = dot(w, lumaW);
-    float lNW = dot(nw, lumaW);
-    float lNE = dot(ne, lumaW);
-    float lSW = dot(sw, lumaW);
-    float lSE = dot(se, lumaW);
-    float gradH = abs(lW - lE) + 0.5 * (abs(lNW - lNE) + abs(lSW - lSE));
-    float gradV = abs(lN - lS) + 0.5 * (abs(lNW - lSW) + abs(lNE - lSE));
-    float edgeDir = clamp((gradV - gradH) / max(gradV + gradH, 1e-4), -1.0, 1.0);
+    float lMin = min(lC, min(min(lN, lS), min(lE, lW)));
+    float lMax = max(lC, max(max(lN, lS), max(lE, lW)));
+    float contrast = lMax - lMin;
+    if (contrast < 0.08) {
+        return c;
+    }
 
-    vec3 alongH = 0.5 * (w + e);
-    vec3 alongV = 0.5 * (n + s);
-    vec3 edgeSmooth = mix(alongV, alongH, edgeDir * 0.5 + 0.5);
+    float gradH = abs(lW - lE);
+    float gradV = abs(lN - lS);
+    
+    vec2 dir = (gradV >= gradH) ? vec2(t.x, 0.0) : vec2(0.0, t.y);
 
-    float edgeStrength = clamp((gradH + gradV) * 1.2, 0.0, 0.35);
+    vec3 edgeBlur = 0.5 * (texture(tex, uv + dir * 0.5).rgb + texture(tex, uv - dir * 0.5).rgb);
+    
+    float blendAmt = smoothstep(0.08, 0.35, contrast) * 0.65;
 
-    vec3 bases = mix(c, edgeSmooth, edgeStrength);
+    return mix(c, edgeBlur, blendAmt);
+}
 
-    float minL = min(lC, min(min(lN, lS), min(lE, lW)));
-    float maxL = max(lC, max(max(lN, lS), max(lE, lW)));
-    float contrast = maxL - minL;
-    float sharp = clamp(0.55 * (1.0 - contrast * 1.1), 0.12, 0.55);
+vec3 applyMotionBlur(sampler2D tex, vec2 uv, vec2 velocity, vec2 fragCoord) {
+    float speed = length(velocity);
+    if (speed < 0.002 || uMotionBlurScale <= 0.01) {
+        return measuUpscale(tex, uv);
+    }
 
-    vec3 res = bases * (1.0 + 4.0 * sharp) - (n + s + e + w) * sharp;
+    vec2 blurVec = velocity * uMotionBlurScale * 0.5;
 
-    vec3 minRGB = min(c, min(min(n, s), min(e, w)));
-    vec3 maxRGB = max(c, max(max(n, s), max(e, w)));
+    float maxLen = 0.04;
+    if (length(blurVec) > maxLen) {
+        blurVec = normalize(blurVec) * maxLen;
+    }
 
-    return clamp(res, minRGB, maxRGB);
+    float jitter = fract(ign(fragCoord) + float(uFrameIndex) * 0.6180339) - 0.5;
+
+    const int sampless = 6;
+
+    vec3 sum = vec3(0.0);
+
+    for (int i = 0; i < sampless; i++) {
+        float t = ((float(i) + 0.5 + jitter) / float(sampless)) - 0.5;
+
+        vec2 sampleUv = clamp(uv + blurVec * t, 0.001, 0.999);
+
+        sum += texture(tex, sampleUv).rgb;
+    }
+
+    return sum / float(sampless);
 }
 
 vec3 computeSSRGR(vec2 uv, vec2 fragCoord) {
@@ -950,6 +927,24 @@ vec3 computeSSRGR(vec2 uv, vec2 fragCoord) {
     return uSunColor * (accum / 10.0) * uSunVisible * 0.35;
 }
 
+vec3 sampleAccumWithMotionBlur(vec2 sampleUv, vec2 refUv) {
+    if (uGgtuEnabled == 1 && uMotionBlurScale > 0.01) {
+        float depth = texture(uSceneDepth, refUv).r;
+
+        vec3 worldPos = reconstructWorld(refUv, depth);
+
+        vec4 prevClip = prevViewProj * vec4(worldPos, 1.0);
+        if (prevClip.w > 0.0) {
+            vec2 prevUv = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+            vec2 velocity = refUv - prevUv;
+
+            return applyMotionBlur(uAccum, sampleUv, velocity, gl_FragCoord.xy);
+        }
+    }
+
+    return measuUpscale(uAccum, sampleUv);
+}
+
 void main() {
 	fragNormal = vec4(0.0);
 
@@ -967,7 +962,7 @@ void main() {
             }
         }
 
-        vec3 ac = measuUpscale(uAccum, warpedUv);
+        vec3 ac = sampleAccumWithMotionBlur(warpedUv, vSkyUv);
         vec3 bloom = texture(uBloomInput, warpedUv).rgb;
 
         ac += bloom * uBloomStrength;
@@ -984,7 +979,7 @@ void main() {
 
         c = pow(c, vec3(1.0 / 2.2));
 
-        float satAmount = 1.12;
+        float satAmount = 1.02;
         float conAmount = 1.08;
         float lumaGrade = dot(c, vec3(0.2126, 0.7152, 0.0722));
         
@@ -993,6 +988,17 @@ void main() {
         c = 0.5 + (satGraded - 0.5) * conAmount;
 
         c = colorGrade(c, sunDir.y);
+
+        {
+            float vigD = length((vSkyUv - 0.5) * vec2(1.0, 0.75));
+            float vig2 = smoothstep(0.75, 0.25, vigD);
+           
+            c *= mix(0.72, 1.0, vig2);
+           
+            float grainN = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+           
+            c += (grainN - 0.5) * 0.012;
+        }
 
         fragColor = vec4(c, 1.0);
         return;
@@ -1028,13 +1034,13 @@ void main() {
 		float wsum = 0.0;
 		float centerDepth = linearDepth(texture(uSceneDepth, vSkyUv).r);
 
-		for (int x = -1; x <= 1; x++) {
-			for (int y = -1; y <= 1; y++) {
+		for (int x = -3; x <= 3; x++) {
+			for (int y = -3; y <= 3; y++) {
 				vec2 uv = vSkyUv + vec2(x, y) * texel;
 
 				float d = linearDepth(texture(uSceneDepth, uv).r);
 				float depthWeight = exp(-abs(d - centerDepth) * 5.0);
-				float spatialWeight = exp(-float(x * x + y * y) * 0.15);
+				float spatialWeight = exp(-float(x * x + y * y) * 0.08);
 				float w = depthWeight * spatialWeight;
 
 				result += texture(uSsaoInput, uv) * w;
@@ -1152,7 +1158,7 @@ void main() {
 		vec2 size = vec2(textureSize(uAccum, 0));
 		vec2 frag = gl_FragCoord.xy;
 
-	    vec3 ac = measuUpscale(uAccum, vSkyUv);
+	    vec3 ac = sampleAccumWithMotionBlur(vSkyUv, vSkyUv);
 	    vec3 bloom = texture(uBloomInput, vSkyUv).rgb;
 
 	    ac += bloom * uBloomStrength;
@@ -1171,7 +1177,7 @@ void main() {
 
 	    c = pow(c, vec3(1.0 / 2.2));
 
-        float satAmount = 1.12;
+        float satAmount = 1.02;
         float conAmount = 1.08;
         float lumaGrade = dot(c, vec3(0.2126, 0.7152, 0.0722));
         
@@ -1180,6 +1186,17 @@ void main() {
         c = 0.5 + (satGraded - 0.5) * conAmount;
 
         c = colorGrade(c, sunDir.y);
+
+        {
+            float vigD = length((vSkyUv - 0.5) * vec2(1.0, 0.75));
+            float vig2 = smoothstep(0.75, 0.25, vigD);
+            
+            c *= mix(0.72, 1.0, vig2);
+            
+            float grainN = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+            
+            c += (grainN - 0.5) * 0.012;
+        }
 
 	    if (uGiDebug == 1 && lightingMode == 1) {
 	    	vec4 nearH = invViewProj * vec4(vSkyUv * 2.0 - 1.0, -1.0, 1.0);
@@ -1208,11 +1225,16 @@ void main() {
 		vec3 s = texelFetch(uScene, px, 0).rgb;
 
 		if (lightingMode == 1) {
-			// float ao = texture(uSsaoResult, vSkyUv).r;
-            float ao = 1.0;
+			float ao = texture(uSsaoResult, vSkyUv).r;
 
 			s *= ao;
-            s += mix(computeVolumetricSunRays(vSkyUv, gl_FragCoord.xy), computeSSRGR(vSkyUv, gl_FragCoord.xy), clamp(uSunVisible, 0.0, 1.0));
+
+            float sunVis = clamp(uSunVisible, 0.0, 1.0);
+            
+            vec3 worldRays = computeVolumetricSunRays(vSkyUv, gl_FragCoord.xy) * 2.5;
+            vec3 screenRays = computeSSRGR(vSkyUv, gl_FragCoord.xy);
+
+            s += mix(worldRays, screenRays, sunVis);
 		}
 
 		if (uGgtuEnabled == 1) {
@@ -1346,7 +1368,7 @@ void main() {
         vec3 groundBounce = uHorizonColor * vec3(0.22, 0.18, 0.14);
         vec3 ambient = mix(groundBounce, skyHemisphere, smoothstep(-0.6, 0.6, upFactor)) * vertexAo * 0.65;
         vec3 indirect = (viewDist < 96.0) ? giSample(vWorldPos + normal * (giVoxelSizes[0] * 0.75)) * uGiStrength * vertexAo : skyHemisphere * 0.20 * uGiStrength * vertexAo;
-        vec3 traceSun = normalize(uSunShadowDir);
+        vec3 traceSun = normalize(uShadowSunDir);
 
         float wrapNdotL = max((dot(normal, traceSun) + 0.15) / 1.15, 0.0);
         float sharpNdotL = max(dot(normal, traceSun), 0.0);
@@ -1364,13 +1386,12 @@ void main() {
             }
         }
 
-        float pneumbraSoft = clamp(viewDist / 48.0, 0.2, 1.0);
+        float pneumbraSoft = clamp(viewDist / 24.0, 0.35, 1.0);
         float softShadowFactor = smoothstep(0.0, 0.55 + 0.40 * pneumbraSoft, sunShadow);
 
-        direct *= sunShadow;
         direct = uSunColor * diffuse * sunAmount * softShadowFactor;
 
-		color = texColor * (ambient + direct + indirect);
+		color = texColor * (ambient + direct * mix(1.0, vertexAo, 0.8) + indirect);
 
         float dayAmount = smoothstep(-0.12, 0.22, sunDir.y);
         float maxRenderDist = 74.0;

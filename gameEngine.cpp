@@ -35,6 +35,30 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+static void spawnSeparateConsole() {
+	if (AllocConsole()) {
+		FILE* fpOut = nullptr;
+		FILE* fpErr = nullptr;
+		FILE* fpIn = nullptr;
+
+		freopen_s(&fpOut, "CONOUT$", "w", stdout);
+		freopen_s(&fpErr, "CONOUT$", "w", stderr);
+        freopen_s(&fpIn, "CONIN$", "r", stdin);
+
+        std::ios::sync_with_stdio(true);
+
+        std::cout.clear();
+        std::cerr.clear();
+        std::cin.clear();
+	}
+}
+
+#endif
+
 static std::string readFile(const std::string& path) {
 	std::ifstream f(path, std::ios::binary);
 	if (!f) {
@@ -344,7 +368,7 @@ GLuint loadTextureArray(const char** paths, int count, int texSize) {
         stbi_image_free(data);
     }
 
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_LINEAR);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
@@ -663,7 +687,7 @@ chunkMesh buildChunkMesh(chunkMesh& out, const Chunk& chunk, int chunkX, int chu
 
                     int plane = slice + 1;
 
-                    const uint8_t lut[4] = { 115, 150, 235, 255 };
+                    const uint8_t lut[4] = { 64, 128, 200, 255 };
 
 					uint8_t ao00 = lut[(aoKey >> 0) & 3];
 					uint8_t ao10 = lut[(aoKey >> 2) & 3];
@@ -1803,9 +1827,9 @@ static void giBuildVoxelTypes(const chunkMap& chunks, const glm::ivec3 origin, i
 	for (int z = 0; z < giDim; z++) {
 		for (int y = 0; y < giDim; y++) {
 			for (int x = 0; x < giDim; x++) {
-				int wx = origin.x + x * vs;
-				int wy = origin.y + y * vs;
-				int wz = origin.z + z * vs;
+				int wx = origin.x + x * vs + vs / 2;
+				int wy = origin.y + y * vs + vs / 2;
+				int wz = origin.z + z * vs + vs / 2;
 
 				int cx = floorDiv(wx, chunkSize);
 				int cy = floorDiv(wy, chunkSize);
@@ -1984,6 +2008,10 @@ std::vector<svoNodeCpu> buildCpuSvo(const chunkMap& chunks, int playerChunkX, in
 }
 
 int main() {
+#ifdef _WIN32
+	spawnSeparateConsole();
+#endif
+
 	std::cout << "STARTUP: START\n" << std::flush;
 	std::cout << "STARTUP: Loading settings from settings.txt..." << std::flush;
 
@@ -2298,9 +2326,6 @@ int main() {
 
     glBindBuffer(GL_ARRAY_BUFFER, fsQuadVbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
-
-    glBufferData(GL_ARRAY_BUFFER, sizeof(quad), nullptr, GL_STATIC_DRAW);
-    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(quad), quad);
 
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
     glEnableVertexAttribArray(0);
@@ -3036,17 +3061,9 @@ int main() {
     std::vector<uint32_t> giCpu;
     std::vector<std::vector<uint32_t>> giVoxelCache(giCascades, std::vector<uint32_t>(giVoxelsPerCascade, 0u));
 
-    glm::ivec3 giOrigin[giCascades] = {
-    	glm::ivec3(0),
-    	glm::ivec3(0),
-    	glm::ivec3(0)
-    };
+    glm::ivec3 giOrigin[giCascades] = {glm::ivec3(0), glm::ivec3(0), glm::ivec3(0)};
 
-    float giVoxelSizeArr[3] = { 
-    	setting("giVoxelSize0", 2.0f),
-        setting("giVoxelSize1", 8.0f),
-        setting("giVoxelSize2", 32.0f)
-    };
+    float giVoxelSizeArr[3] = {setting("giVoxelSize0", 2.0f), setting("giVoxelSize1", 8.0f), setting("giVoxelSize2", 32.0f)};
 
     GLuint svoSsbo = 0;
 
@@ -3248,11 +3265,19 @@ int main() {
 
 		glm::mat4 baseProjection = glm::perspective(glm::radians(cfov), static_cast<float>(width) / static_cast<float>(height), 0.1f, 800.0f);
 		glm::mat4 projection = baseProjection;
+
+		if (ggtuEnabled && !isGeneratedFrame) {
+			glm::vec2 jitter = halton8[accumFrame & 7] - glm::vec2(0.5f);
+
+			projection[2][0] += (jitter.x * 2.0f) / static_cast<float>(pastWidth);
+			projection[2][1] += (jitter.y * 2.0f) / static_cast<float>(pastHeight);
+		}
+
 		glm::mat4 view = glm::lookAt(camPos, camPos + camFront, up);
 		glm::mat4 currVp = projection * view;
 		glm::mat4 currBaseVp = baseProjection * view;
 
-		static glm::mat4 prevVp = currVp;
+		static glm::mat4 prevVp = currBaseVp;
 		static glm::mat4 prevBaseVp = baseProjection * view;
 
 		glm::mat4 model(1.0f);
@@ -3274,7 +3299,7 @@ int main() {
 			accumFrame++;
 		}
 
-		float blend = 1.0f;
+		float blend = (ggtuEnabled && accumFrame > 1) ? 0.12f : 1.0f;
 
 		static int lightingMode = 0;
 
@@ -3432,8 +3457,11 @@ int main() {
 	            	int vs = (int)giVoxelSizeArr[c];
 	            	int half = giDim * vs / 2;
 	            	int maxY = std::max(0, worldHeight - giDim * vs);
+	            	int wantedY = floorDiv(py - half, vs) * vs;
 
-	            	glm::ivec3 want(floorDiv(px - half, vs) * vs, std::clamp(py - half, 0, maxY), floorDiv(pz - half, vs) * vs);
+	            	wantedY = std::clamp(wantedY, 0, maxY);
+
+	            	glm::ivec3 want(floorDiv(px - half, vs) * vs, wantedY, floorDiv(pz - half, vs) * vs);
 
 	            	int stepThreshold = std::max(vs, (giDim / 4) * vs);
 
@@ -3441,6 +3469,10 @@ int main() {
 
 	            	int warmupPasses = 1;
 	            	if (giDirty || moved) {
+	            		glm::ivec3 oldOrigin = giOrigin[c];
+
+	            		bool originChanged = want.x != oldOrigin.x || want.y != oldOrigin.y || want.z != oldOrigin.z;
+
 	            		giOrigin[c] = want;
 
 	            		giBuildVoxelTypes(chunks, giOrigin[c], vs, giVoxelCache[c]);
@@ -3448,8 +3480,32 @@ int main() {
 	            		glBindBuffer(GL_SHADER_STORAGE_BUFFER, giVoxelSsbo);
 	            		glBufferSubData(GL_SHADER_STORAGE_BUFFER, c * voxelBytes, voxelBytes, giVoxelCache[c].data());
 
-	            		glBindBuffer(GL_SHADER_STORAGE_BUFFER, giBaseSsbo);
-	            		glBufferSubData(GL_SHADER_STORAGE_BUFFER, c * histBytes, histBytes, zeroCascade.data());
+	            		if (originChanged) {
+						    std::vector<float> oldHist((size_t)giDim * giDim * giDim * 4, 0.0f);
+						    std::vector<float> newHist((size_t)giDim * giDim * giDim * 4, 0.0f);
+
+						    glBindBuffer(GL_SHADER_STORAGE_BUFFER, giBaseSsbo);
+						    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, c * histBytes, histBytes, oldHist.data());
+
+						    int shx = (want.x - oldOrigin.x) / vs;
+						    int shy = (want.y - oldOrigin.y) / vs;
+						    int shz = (want.z - oldOrigin.z) / vs;
+
+						    for (int z = 0; z < giDim; ++z) {						        for (int y = 0; y < giDim; ++y) {
+						            for (int x = 0; x < giDim; ++x) {
+						                int ox = x + shx, oy = y + shy, oz = z + shz;
+						                if (ox < 0 || oy < 0 || oz < 0 || ox >= giDim || oy >= giDim || oz >= giDim) continue;
+						                
+						                size_t ni = (size_t)((z * giDim + y) * giDim + x) * 4;
+						                size_t oi = (size_t)((oz * giDim + oy) * giDim + ox) * 4;
+						                
+						                for (int k = 0; k < 4; ++k) newHist[ni + k] = oldHist[oi + k];
+						            }
+						    	}
+						    }
+
+						    glBufferSubData(GL_SHADER_STORAGE_BUFFER, c * histBytes, histBytes, newHist.data());
+						}
 
 	            		glUniform3iv(giOriginsCLoc, giCascades, (const GLint*)giOrigin);
 

@@ -1,4 +1,3 @@
-
 int pastWidth = 640;
 int pastHeight = 480;
 
@@ -42,9 +41,9 @@ constexpr int baseSnowLine = worldHeight * 58 / 100;
 
 int giDim = 16;
 int giCascades = 3;
-int cascadeRays0 = 3;
-int cascadeRays1 = 4;
-int cascadeRays2 = 5;
+int cascadeRays0 = 15;
+int cascadeRays1 = 32;
+int cascadeRays2 = 64;
 
 int frameGenAmount = 2;
 
@@ -52,11 +51,14 @@ const char* stringed = "placeholder";
 const float renderScale = 0.65f;
 const char startTime = "6:00 am";
 
+float giVoxelSize0 = 2.0f;
+float giVoxelSize1 = 8.0f;
+float giVoxelSize2 = 32.0f;
 float ssaoRadius = 0.75f;
 float ssaoBias = 0.003f;
 float ssaoIntensity = 1.5f;
 float shadowFactor = 0.20f;
-float giStrength = 1.25f;
+float giStrength = 3.0f;
 float bloomStrength = 0.22f;
 float exposureKey = 0.18f;
 float exposureBias = 0.5f;
