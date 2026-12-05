@@ -2502,6 +2502,25 @@ int main() {
 	    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
 	}
 
+	GLuint rayFbo = 0, rayTex = 0;
+	
+	int rayW = std::max(1, pastWidth / 4);
+	int rayH = std::max(1, pastHeight / 4);
+	
+	glGenFramebuffers(1, &rayFbo);
+	glGenTextures(1, &rayTex);
+	
+	glBindTexture(GL_TEXTURE_2D, rayTex);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, rayW, rayH, 0, GL_RGBA, GL_FLOAT, nullptr);
+	
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	
+	glBindFramebuffer(GL_FRAMEBUFFER, rayFbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rayTex, 0);
+
 	glBindTexture(GL_TEXTURE_2D, ssaoNoiseTex);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, 4, 4, 0, GL_RGBA, GL_FLOAT, ssaoNoise.data());
 
@@ -2658,6 +2677,7 @@ int main() {
 	GLint ssaoIntensityLoc = glGetUniformLocation(shaderProgram, "uSsaoIntensity");
 	GLint ssgiOffsetsLoc = glGetUniformLocation(shaderProgram, "uSsgiOffsets[0]");
 	GLint ssaoResultLoc = glGetUniformLocation(shaderProgram, "uSsaoResult");
+	GLint raysTexLoc = glGetUniformLocation(shaderProgram, "uRaysTex");
 	GLint ssaoInputLoc = glGetUniformLocation(shaderProgram, "uSsaoInput");
 	GLint viewProjLoc = glGetUniformLocation(shaderProgram, "viewProj");
 	GLint shadowFactorLoc = glGetUniformLocation(shaderProgram, "uShadowFactor");
@@ -2792,6 +2812,9 @@ int main() {
 		uploadFailed.clear();
 		desired.reserve((renderRadius * 2 + 1) * (renderRadius * 2 + 1) * chunksPerColumn);
 
+		int buildsThisCall = 0;
+		int colsThisCall = 0;
+
 		for (int cy = 0; cy < chunksPerColumn; cy++) {
 			for (int cz = playerChunkZ - renderRadius; cz <= playerChunkZ + renderRadius; cz++) {
 				for (int cx = playerChunkX - renderRadius; cx <= playerChunkX + renderRadius; cx++) {
@@ -2825,6 +2848,13 @@ int main() {
 				}
 
 				if (!anythingMissing) continue;
+				if (colsThisCall >= 1) {
+					chunksNeedUpdate = true;
+
+					continue;
+				}
+
+				colsThisCall++;
 
 				float grid[noiseGridSize][noiseGridSize];
 
@@ -2842,14 +2872,18 @@ int main() {
 						empty.hasAnySolid = false;
 
 						chunks.emplace(k, empty);
+						
 						allocSlot(k);
+						
 						newlyAdded.push_back(k);
 
 						continue;
 					}
 
 					chunks.emplace(k, makeChunkFromGrid(cx, cy, cz, grid));
+					
 					allocSlot(k);
+					
 					newlyAdded.push_back(k);
 				}
 			}
@@ -2875,6 +2909,11 @@ int main() {
 	        int cx = keyToCx(k);
 			int cy = keyToCy(k);
 			int cz = keyToCz(k);
+			if (chunks.count(k) == 0) {
+				chunksNeedUpdate = true;
+
+				continue;
+			}
 
 	        const Chunk& c = chunks.at(k);
 
@@ -2884,6 +2923,16 @@ int main() {
 	        	meshCache.try_emplace(k);
 
 	        	continue;
+	        }
+
+	        if (!meshCache.count(k)) {
+	        	if (buildsThisCall >= 2) {
+	        		chunksNeedUpdate = true;
+
+	        		continue;
+	        	}
+
+	        	buildsThisCall++;
 	        }
 
 	        auto [it, insterted] = meshCache.try_emplace(k);
@@ -2908,6 +2957,8 @@ int main() {
 			if (uploadFailed.count(k)) continue;
 
 			uint32_t slot = chunkSlots[k];
+			if (chunks.count(k) == 0) continue;
+			
 			const Chunk& c = chunks.at(k);
 
 			drawElementsCommand cmd{};
@@ -2925,6 +2976,8 @@ int main() {
 	};
 
 	std::cout << "STARTUP: Before initial rebuildChunks();\n" << std::flush;
+
+	chunksNeedUpdate = false;
 
 	rebuildChunks();
 
@@ -3146,18 +3199,8 @@ int main() {
 
 		glm::vec3 sunDir = glm::normalize(glm::vec3(std::cos(sunAng), std::sin(sunAng), 0.0f));
 
-		static int sunJitterIdx = 0;
-
-		sunJitterIdx = (sunJitterIdx + 1) & 15;
-	
-		float jx = (((sunJitterIdx * 7) & 15) / 15.0f) - 0.5f;
-		float jy = (((sunJitterIdx * 11) & 15) / 15.0f) - 0.5f;
-		float jz = (((sunJitterIdx * 13) & 15) / 15.0f) - 0.5f;
-
-		glm::vec3 shadowSunDir = glm::normalize(sunDir + glm::vec3(jx * 0.008f, jy * 0.006f, jz * 0.008f));
-
 		glUniform3f(sunDirLoc, sunDir.x, sunDir.y, sunDir.z);
-		glUniform3f(shadowSunDirLoc, shadowSunDir.x, shadowSunDir.y, shadowSunDir.z);
+		glUniform3f(shadowSunDirLoc, sunDir.x, sunDir.y, sunDir.z);
 
 		glfwGetFramebufferSize(window, &width, &height);
 
@@ -3258,21 +3301,8 @@ int main() {
 
 		frameSubIdx = (frameSubIdx + 1) % frameGenAmount;
 
-		static const glm::vec2 halton8[8] = {
-			{0.5000f, 0.3333f}, {0.2500f, 0.6667f}, {0.7500f, 0.1111f}, {0.1250f, 0.4444f},
-    		{0.6250f, 0.7778f}, {0.3750f, 0.2222f}, {0.8750f, 0.5556f}, {0.0625f, 0.8889f}
-		};
-
 		glm::mat4 baseProjection = glm::perspective(glm::radians(cfov), static_cast<float>(width) / static_cast<float>(height), 0.1f, 800.0f);
 		glm::mat4 projection = baseProjection;
-
-		if (ggtuEnabled && !isGeneratedFrame) {
-			glm::vec2 jitter = halton8[accumFrame & 7] - glm::vec2(0.5f);
-
-			projection[2][0] += (jitter.x * 2.0f) / static_cast<float>(pastWidth);
-			projection[2][1] += (jitter.y * 2.0f) / static_cast<float>(pastHeight);
-		}
-
 		glm::mat4 view = glm::lookAt(camPos, camPos + camFront, up);
 		glm::mat4 currVp = projection * view;
 		glm::mat4 currBaseVp = baseProjection * view;
@@ -3299,7 +3329,7 @@ int main() {
 			accumFrame++;
 		}
 
-		float blend = (ggtuEnabled && accumFrame > 1) ? 0.12f : 1.0f;
+		float blend = 1.0f;
 
 		static int lightingMode = 0;
 
@@ -3381,8 +3411,6 @@ int main() {
 
 		    rebuildChunks();
 
-		    giDirty = true;
-
 		    uploadVoxelTbo();
 		    uploadBrickTbo();
 
@@ -3398,8 +3426,6 @@ int main() {
 			lastTboChunkX = newChunkX;
 			lastTboChunkZ = newChunkZ;
 			lastTboChunkY = newChunkY;
-
-			chunksNeedUpdate = false;
 		}
 
 		static bool tabWasDown = false;
@@ -3718,6 +3744,42 @@ int main() {
 
 			glm::mat4 blendIdentity(1.0f);
 
+			if (lightingMode == 1) {
+				glBindFramebuffer(GL_FRAMEBUFFER, rayFbo);
+
+				glViewport(0, 0, rayW, rayH);
+
+				glDisable(GL_DEPTH_TEST);
+
+				glUseProgram(shaderProgram);
+
+				glUniform1i(uModeLoc, 14);
+
+				glUniformMatrix4fv(mvpLoc, 1, GL_FALSE, glm::value_ptr(blendIdentity));
+
+				glActiveTexture(GL_TEXTURE5);
+
+				glBindTexture(GL_TEXTURE_2D, sceneDepthTex);
+
+				glUniform1i(sceneDepthLoc, 5);
+
+				glActiveTexture(GL_TEXTURE3);
+
+				glBindTexture(GL_TEXTURE_2D, sceneTex);
+
+				glUniform1i(uSceneLoc, 3);
+
+				glBindVertexArray(fsQuadVao);
+
+				glBindBuffer(GL_ARRAY_BUFFER, fsQuadVbo);
+
+				glDrawArrays(GL_TRIANGLES, 0, 6);
+
+				glBindVertexArray(0);
+
+				glEnable(GL_DEPTH_TEST);
+			}
+
 			 if (lightingMode == 1) {
 				glBindFramebuffer(GL_FRAMEBUFFER, aoFbo);
 				glViewport(0, 0, aoW0, aoH0);
@@ -3787,6 +3849,10 @@ int main() {
 			glViewport(0, 0, pastWidth, pastHeight);
 
 			glUniform1i(uModeLoc, 4);
+
+			glActiveTexture(GL_TEXTURE10);
+			glBindTexture(GL_TEXTURE_2D, rayTex);
+			glUniform1i(raysTexLoc, 10);
 
 			glActiveTexture(GL_TEXTURE5);
 			glBindTexture(GL_TEXTURE_2D, sceneDepthTex);
