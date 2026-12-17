@@ -33,6 +33,9 @@ layout(std430, binding = 4) buffer giHistoryBuffer {
 	vec4 giHistory[];
 };
 
+layout(rgba16f, binding = 5) uniform image3D uFroxel;
+layout(rgba16f, binding = 6) writeonly uniform image3D uFroxInt;
+
 // some uniforms
 
 uniform int uCascadeIndex;
@@ -43,8 +46,62 @@ uniform float giVoxelSizes[3];
 uniform int uGiDim;
 uniform int uRayCount;
 uniform int uFillPass;
+uniform int uFroxelPass;
+uniform sampler2D uHeight;
+uniform mat4 uInvVp;
+uniform vec3 uCamPos;
+uniform vec3 uCamFront;
+uniform vec2 uHmOrigin;
+uniform float uHmSize;
+uniform vec3 uFroxelDim;
+uniform float uDensity;
+uniform float uScatter;
 
 int nGi;
+
+const float froxNear = 0.1;
+const float froxFar = 800.0;
+
+float heightAt(vec2 wxz) {
+	vec2 uv = (wxz - uHmOrigin) / uHmSize;
+	if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) {
+		return -1.0e9;
+	}
+
+	return textureLod(uHeight, uv, 0.0).r;
+}
+
+void froxelMain() {
+	ivec3 id = ivec3(gl_GlobalInvocationID);
+	if (float(id.x) >= uFroxelDim.x || float(id.y) >= uFroxelDim.y || float(id.z) >= uFroxelDim.z) return;
+
+	vec2 ndc = (vec2(id.xy) + 0.5) / uFroxelDim.xy * 2.0 - 1.0;
+	
+	float zn = (float(id.z) + 0.5) / uFroxelDim.z;
+	float viewZ = froxNear * pow(froxFar / froxNear, zn);
+
+	vec4 farPt = uInvVp * vec4(ndc, 1.0, 1.0);
+
+	vec3 dir = normalize(farPt.xyz / farPt.w - uCamPos);
+
+	float t = viewZ / max(dot(dir, uCamFront), 1e-4);
+
+	vec3 p = uCamPos + dir * t;
+
+	float vis = 1.0;
+
+	for (int s = 1; s <= 24; s++) {
+		vec3 q = p + uSunDir * (float(s) * 4.0);
+		if (q.y > 256.0) break;
+		if (q.y < heightAt(q.xz)) {
+			vis = 0.0;
+
+			break;
+		}
+	}
+
+	imageStore(uFroxel, id, vec4(vis, 0.0, 0.0, 1.0));
+}
 
 uint voxelIndex(ivec3 p) {
 	nGi = int(uGiDim);
@@ -105,7 +162,55 @@ vec3 sampleUpperCascade(int upperC, vec3 wp) {
     return mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
 }
 
+void froxelIntegrate() {
+	ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+	if (xy.x >= int(uFroxelDim.x) || xy.y >= int(uFroxelDim.y)) return;
+	if (gl_GlobalInvocationID.z != 0u) return;
+
+	vec2 ndc = (vec2(xy) + 0.5) / uFroxelDim.xy * 2.0 - 1.0;
+    
+    vec4 farPt = uInvVp * vec4(ndc, 1.0, 1.0);
+    
+    vec3 dir = normalize(farPt.xyz / farPt.w - uCamPos);
+    
+    float cosT = dot(dir, uSunDir);
+    float g = 0.6;
+    float phase = (1.0 - g * g) / (4.0 * 3.14159 * pow(1.0 + g * g - 2.0 * g * cosT, 1.5));
+
+    vec3 S = vec3(0.0);
+    
+    float T = 1.0;
+
+    for (int z = 0; z < int(uFroxelDim.z); z++) {
+        float z0 = froxNear * pow(froxFar / froxNear, float(z) / uFroxelDim.z);
+        float z1 = froxNear * pow(froxFar / froxNear, float(z + 1) / uFroxelDim.z);
+        float dz = z1 - z0;
+        float vis = imageLoad(uFroxel, ivec3(xy, z)).r;
+        float sunH = uSunDir.y;
+
+        vec3 sunTint = mix(vec3(0.12, 0.18, 0.32), vec3(1.0, 0.96, 0.90), clamp(sunH * 3.0, 0.0, 1.0));
+
+        S += T * vis * phase * uScatter * 0.005 * dz * sunTint ;
+        
+        T *= exp(-uDensity * dz);
+        
+        imageStore(uFroxInt, ivec3(xy, z), vec4(S, T));
+    }
+}
+
 void main() {
+	if (uFroxelPass == 1) {
+		froxelMain();
+
+		return;
+	}
+
+	if (uFroxelPass == 2) {
+		froxelIntegrate();
+
+		return;
+	}
+
 	uint giVoxels = uint(uGiDim * uGiDim * uGiDim);
 
 	nGi = int(uGiDim);
@@ -190,12 +295,9 @@ void main() {
 
     for (int r = 0; r < uRayCount; ++r) {
     	vec3 rd = getRayDir(r, jitter);
+    	vec3 rayRad = vec3(0.0);
 
-    	bool hit = false;
-
-    	uint hitType = 0u;
-
-    	ivec3 hitVox = p;
+    	float transmittance = 1.0;
 
     	for (int s = 0; s < 4; ++s) {
     		ivec3 q = ivec3(floor(probeLocal + rd * (tStart + (float(s) + 0.5) * dt)));
@@ -203,31 +305,34 @@ void main() {
 
     		uint vt = voxelType[cOffset + voxelIndex(q)];
     		if (vt != 0u) {
-    			hit = true;
-    			hitType = vt;
-    			hitVox = q;
+    			vec3 albedo = albedoFor(vt) * 1.8;
 
-    			break;
+    			ivec3 sunProbe = q + ivec3(round(uSunDir * 3.0));
+
+    			bool sh = insideGrid(sunProbe) && voxelType[cOffset + voxelIndex(sunProbe)] != 0u;
+
+    			vec3 direct = albedo * sunCol * day * (sh ? 0.10 : 1.0);
+
+    			ivec3 airVox = q - ivec3(round(rd));
+    			ivec3 sampleVox = insideGrid(airVox) ? airVox : q;
+
+    			vec3 bounce = albedo * giHistory[cOffset + voxelIndex(sampleVox)].rgb * multiBounceFeedbackMultiplier;
+
+    			rayRad += transmittance * (direct + bounce);
+
+    			transmittance *= 0.3;
     		}
     	}
 
-    	if (hit) {
-    		vec3 albedo = albedoFor(hitType) * 1.8;
-
-    		ivec3 airVox = hitVox - ivec3(round(rd));
-    		ivec3 sampleVox = insideGrid(airVox) ? airVox : hitVox;
-
-    		bool sh = insideGrid(hitVox + ivec3(round(uSunDir * 3.0))) && voxelType[cOffset + voxelIndex(hitVox + ivec3(round(uSunDir * 3.0)))] != 0u;
-
-    		vec3 direct = albedo * sunCol * day * (sh ? 0.10 : 1.0);
-    		vec3 bounce = albedo * giHistory[cOffset + voxelIndex(sampleVox)].rgb * multiBounceFeedbackMultiplier;
-
-    		rad += direct + bounce;
-    	} else if (uCascadeIndex < 2) {
-    		rad += sampleUpperCascade(uCascadeIndex + 1, probeWorld + rd * (tEnd * giVoxelSizes[uCascadeIndex]));
-    	} else {
-    		rad += skyCol * (rd.y * 0.4 + 0.6);
+    	if (transmittance > 0.5) {
+    		if (uCascadeIndex < 2) {
+    			rayRad += transmittance * sampleUpperCascade(uCascadeIndex + 1, probeWorld + rd * (tEnd * giVoxelSizes[uCascadeIndex]));
+    		} else {
+    			rayRad += transmittance * skyCol * (rd.y * 0.4 + 0.6);
+    		}
     	}
+
+    	rad += rayRad;
     }
 
     vec3 blended = mix(giHistory[gIdx].rgb, rad / float(uRayCount), 0.20);

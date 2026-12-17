@@ -39,17 +39,17 @@ constexpr float flyMaxSpeed = 10.0f;
 constexpr bool kCurtainRays = false;
 constexpr int baseSnowLine = worldHeight * 58 / 100;
 
-int giDim = 16;
+int giDim = 32;
 int giCascades = 3;
-int cascadeRays0 = 15;
-int cascadeRays1 = 32;
-int cascadeRays2 = 64;
+int cascadeRays0 = 24;
+int cascadeRays1 = 16;
+int cascadeRays2 = 8;
 
 int frameGenAmount = 2;
 
 const char* stringed = "placeholder";
 const float renderScale = 0.65f;
-const char startTime = "6:00 am";
+const char startTime = "12:00 pm";
 
 float giVoxelSize0 = 2.0f;
 float giVoxelSize1 = 8.0f;
@@ -58,13 +58,13 @@ float ssaoRadius = 0.75f;
 float ssaoBias = 0.003f;
 float ssaoIntensity = 1.5f;
 float shadowFactor = 0.20f;
-float giStrength = 3.0f;
+float giStrength = 1.5f;
 float bloomStrength = 0.22f;
 float exposureKey = 0.18f;
-float exposureBias = 0.5f;
+float exposureBias = 1.0f;
 float exposureSpeed = 1.5f;
 float giDebug = 0.0f;
 float aeFloor = 0.01f;
-float exposureMin = 0.50f;
-float exposureMax = 1.35f;
+float exposureMin = 0.05f;
+float exposureMax = 8.0f;
 float motionBlurScale = 0.55f;

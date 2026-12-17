@@ -100,6 +100,16 @@ uniform float uMotionBlurScale;
 uniform float uFogDensity;
 uniform vec3 uShadowSunDir;
 uniform sampler2D uRaysTex;
+uniform sampler2D uPrevDepth;
+uniform sampler2D uAccumPrev;
+uniform sampler2D uPrevPrevDepth;
+uniform mat4 prevPrevViewProj;
+uniform mat4 uVpA;
+uniform mat4 uVpB;
+uniform mat4 uVpF;
+uniform float uPhase;
+uniform sampler3D uFroxel;
+uniform sampler3D uFroxInt;
 
 const int brickSize = 8;
 const int cascadeDims[3] = int[3](32, 16, 8);
@@ -724,14 +734,16 @@ vec3 computeVolumetricSunRays(vec2 uv, vec2 fragCoord) {
 
     float elevationFade = smoothstep(-0.12, 0.08, sunH);
     float skyAtten = isSky ? 0.35 : 1.0;
-    float litFrac = clamp(litLen / max(totalLen * 0.5, 1e-4), 0.0, 1.0);
+    float litFrac = clamp(litLen / max(totalLen, 1e-4), 0.0, 1.0);
     float shafts = pow(litFrac, 3.0);
+    float fade = exp(-totalLen * 0.03);
+    float surfFade = isSky ? 1.0 : smoothstep(4.0, 24.0, dist);
 
-    return normalizedSun * shafts * 0.35 * phase * elevationFade * skyAtten;
+    return normalizedSun * shafts * 0.35 * phase * elevationFade * skyAtten * fade * surfFade;
 }
 
 vec3 colorGrade(vec3 c, float sunH) {
-    float luma = dot(c, vec3(0.2126, 0.7152, 0.722));
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
     float shadowMask = 1.0 - smoothstep(0.0, 0.45, luma);
     float highlightMask = smoothstep(0.55, 1.0, luma);
 
@@ -1005,7 +1017,7 @@ vec3 computeSSRGR(vec2 uv, vec2 fragCoord) {
 
         float d = texture(uSceneDepth, curUv).r;
         if (d >= 0.9998) {
-            accum += (1.0 - float(i) / 10.0);
+            accum += (1.0 - 0.5 * float(i) / 10.0);
         }
     }
 
@@ -1033,10 +1045,115 @@ vec3 sampleAccumWithMotionBlur(vec2 sampleUv, vec2 refUv) {
 void main() {
 	fragNormal = vec4(0.0);
 
-    if (uMode == 14) {
-        vec3 w = computeVolumetricSunRays(vSkyUv, gl_FragCoord.xy) * 2.5;
+    if (uMode == 15) {
+        float depthB = texture(uSceneDepth, vSkyUv).r;
 
-        fragColor = vec4(w, 1.0);
+        mat4 invB = inverse(uVpB);
+
+        vec4 wp4 = invB * vec4(vSkyUv * 2.0 - 1.0, depthB * 2.0 - 1.0, 1.0);
+
+        vec3 w = wp4.xyz / wp4.w;
+
+        vec4 cA = uVpA * vec4(w, 1.0);
+        vec4 cB = uVpB * vec4(w, 1.0);
+
+        bool vA = false;
+        bool vB = false;
+
+        vec2 uvA = vSkyUv;
+        vec2 uvB = vSkyUv;
+
+        vec3 colA = vec3(0.0);
+        vec3 colB = vec3(0.0);
+        if (cA.w > 0.0) {
+            uvA = clamp(cA.xy / cA.w * 0.5 + 0.5, 0.001, 0.999);
+
+            float dA = linearDepth(texture(uPrevPrevDepth, uvA).r);
+
+            vA = abs(dA - cA.w) <= 0.05 * cA.w + 0.1;
+
+            colA = texture(uAccumPrev, uvA).rgb;
+        }
+
+        if (cB.w > 0.0) {
+            uvB = clamp(cB.xy / cB.w * 0.5 + 0.5, 0.001, 0.999);
+
+            float dB = linearDepth(texture(uSceneDepth, uvB).r);
+
+            vB = abs(dB - cB.w) <= 0.05 * cB.w + 0.1;
+
+            colB = texture(uAccum, uvB).rgb;
+        }
+
+        vec3 ac;
+        if (vA && vB) {
+            float disagree = length(colA - colB) / max(length(colB), 0.02);
+            
+            vec3 blended = mix(colA, colB, uPhase);
+
+            float w = smoothstep(0.15, 0.45, disagree);
+
+            ac = mix(blended, (uPhase < 0.5 ? colA : colB), w);
+        } else if (vA) {
+            ac = colA;
+        } else if (vB) {
+            ac = colB;
+        } else {
+            ac = texture(uAccum, vSkyUv).rgb;
+        }
+
+        vec3 bloom = texture(uBloomInput, vSkyUv).rgb;
+
+        ac += bloom * uBloomStrength;
+
+        float vig = smoothstep(3.5, 0.8, distance(vSkyUv, vec2(0.5)));
+
+        vig = mix(0.6, 1.0, vig);
+
+        ac *= vig;
+
+        float exposure = (lightingMode == 1) ? texelFetch(uExposureTex, ivec2(0), 0).r : 1.1;
+
+        vec3 exposed = ac * exposure;
+        vec3 c = (lightingMode == 1) ? mix(aces(exposed), agx(exposed), 0.7) : aces(exposed);
+
+        c = pow(c, vec3(1.0 / 2.2));
+
+        float satAmount = 1.02;
+        float conAmount = 1.08;
+        float lumaGrade = dot(c, vec3(0.2126, 0.7152, 0.0722));
+
+        vec3 satGraded = vec3(lumaGrade) + (c - vec3(lumaGrade)) * satAmount;
+
+        c = 0.5 + (satGraded - 0.5) * conAmount;
+        c = colorGrade(c, sunDir.y);
+
+        {
+            float vigD = length((vSkyUv - 0.5) * vec2(1.0, 0.75));
+            float vig2 = smoothstep(0.75, 0.25, vigD);
+
+            c *= mix(0.72, 1.0, vig2);
+
+            float grainN = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+
+            c += (grainN - 0.5) * 0.012;
+        }
+
+        fragColor = vec4(c, 1.0);
+
+        return;
+    }
+
+    if (uMode == 14) {
+        float dd = texture(uSceneDepth, vSkyUv).r;
+        float vz = linearDepth(dd);
+        float zn = log(vz / 0.1) / log(800.0 / 0.1);
+
+        ivec3 cell = ivec3(vSkyUv.x * 64.0, vSkyUv.y * 36.0, clamp(int(zn * 32.0), 0, 31));
+
+        float vis = texelFetch(uFroxel, cell, 0).r;
+
+        fragColor = vec4(vec3(vis), 1.0);
 
         return;
     }
@@ -1044,18 +1161,59 @@ void main() {
     if (uMode == 13) {
         vec2 warpedUv = vSkyUv;
 
+        bool hasA = true;
+
+        vec3 worldPos = vec3(0.0);
+
+        bool hasWorld = false;
+
         if (uGgtuEnabled == 1) {
             float depth = texture(uSceneDepth, vSkyUv).r;
 
             vec3 worldPos = reconstructWorld(vSkyUv, depth);
 
+            hasWorld = true;
+
             vec4 prevClip = prevViewProj * vec4(worldPos, 1.0);
+
+            hasA = false;
+
             if (prevClip.w > 0.0) {
                 warpedUv = clamp((prevClip.xy / prevClip.w) * 0.5 + 0.5, 0.001, 0.999);
+
+                float storedDist = linearDepth(texture(uPrevDepth, warpedUv).r);
+
+                hasA = abs(storedDist - prevClip.w) < 0.05 * prevClip.w + 0.1;
             }
+
+            if (!hasA) warpedUv = vSkyUv;
         }
 
         vec3 ac = sampleAccumWithMotionBlur(warpedUv, vSkyUv);
+        if (uGgtuEnabled == 1 && hasWorld) {
+            vec4 prevPrevClip = prevPrevViewProj * vec4(worldPos, 1.0);
+            if (prevPrevClip.w > 0.0) {
+                vec2 uvB = clamp((prevPrevClip.xy / prevPrevClip.w) * 0.5 + 0.5, 0.001, 0.999);
+
+                float storedB = linearDepth(texture(uPrevPrevDepth, uvB).r);
+
+                bool validB = abs(storedB - prevPrevClip.w) <= 0.05 * prevPrevClip.w + 0.1;
+                if (validB) {
+                    vec3 acB = texture(uAccumPrev, uvB).rgb;
+
+                    float lumA = dot(ac, vec3(0.2126, 0.7152, 0.0722));
+                    float lumB = dot(acB, vec3(0.2126, 0.7152, 0.0722));
+
+                    bool agree = abs(lumA - lumB) <= 0.1 * max(lumA, 0.02) + 0.02;
+                    if (agree) {
+                        ac = mix(ac, acB, 0.25);
+                    } else if (!hasA) {
+                        ac = acB;
+                    }
+                }
+            }
+        }
+
         vec3 bloom = texture(uBloomInput, warpedUv).rgb;
 
         ac += bloom * uBloomStrength;
@@ -1266,7 +1424,7 @@ void main() {
 	    float exposure = (lightingMode == 1) ? texelFetch(uExposureTex, ivec2(0), 0).r : 1.1;
 
         vec3 exposed = ac * exposure;
-	    vec3 c = (lightingMode == 1) ? mix(aces(exposed), agx(exposed), 0.5) : aces(exposed);
+	    vec3 c = (lightingMode == 1) ? mix(aces(exposed), agx(exposed), 0.7) : aces(exposed);
 
 	    c = pow(c, vec3(1.0 / 2.2));
 
@@ -1326,7 +1484,9 @@ void main() {
          
             vec3 rays = vec3(0.0);
 
-            if (sunVis > 0.001) rays += computeSSRGR(vSkyUv, gl_FragCoord.xy) * sunVis;
+            const float SS_SCALE = 1.0;
+
+            if (sunVis > 0.001) rays += computeSSRGR(vSkyUv, gl_FragCoord.xy) * sunVis * SS_SCALE;
             if (sunVis < 0.999) {
                 vec2 rtex = 1.0 / vec2(textureSize(uRaysTex, 0));
 
@@ -1338,10 +1498,21 @@ void main() {
                     }
                 }
 
-                rays += (rsum / 9.0) * (1.0 - sunVis);
+                const float WS_SCALE = 1.0;
+
+                rays += (rsum / 9.0) * (1.0 - sunVis) * WS_SCALE;
             }
 
-            s += rays;
+            {
+                float fdepth = texture(uSceneDepth, vSkyUv).r;
+                float fvz = linearDepth(fdepth);
+                float fzn = clamp(log(fvz / 0.1) / log(800.0 / 0.1), 0.0, 1.0);
+                float jitterZ = 0.0;
+                
+                vec4 fi = textureLod(uFroxInt, vec3(vSkyUv, clamp(fzn + jitterZ, 0.0, 1.0)), 0.0);
+                
+                if (fdepth < 0.9999) s = any(isnan(fi)) ? vec3(1.0, 0.0, 1.0) : s * fi.a + fi.rgb;
+            }
 		}
 
 		if (uGgtuEnabled == 1) {
@@ -1443,6 +1614,42 @@ void main() {
 
 	vec3 texColor = texture(texAtlas, vec3(vUv, float(vLayer))).rgb;
 
+    vec2 nuv;
+
+    vec3 tanA;
+    vec3 tanB;
+    if (vFace <= 1u)      { 
+        nuv = vWorldPos.yz; 
+
+        tanA = vec3(0,1,0); 
+        
+        tanB = vec3(0,0,1); 
+    } else if (vFace <= 3u) { 
+        nuv = vWorldPos.xz; 
+
+        tanA = vec3(1,0,0); 
+        
+        tanB = vec3(0,0,1); 
+    } else { 
+        nuv = vWorldPos.xy; 
+
+        tanA = vec3(1,0,0); 
+
+        tanB = vec3(0,1,0); 
+    }
+
+    vec3 faceNormal = normal;
+
+    float n1 = valueNoise(nuv * 0.25);
+    float n2 = valueNoise(nuv * 0.25 + vec2(17.3, 41.7));
+
+    //    normal = normalize(normal + tanA * (n1 - 0.5) * 0.5 + tanB * (n2 - 0.5) * 0.15);
+
+    // float macro = 0.8 + 0.2 * valueNoise(nuv * 0.1);
+    // float micro = 0.93 + 0.14 * valueNoise(nuv * 4.0 + vec2(53.1, 19.7));
+
+    // texColor *= micro * macro;
+
 	float sunHeight = sunDir.y;
 
 	vec3 sunColor = mix(vec3(1.0, 0.50, 0.20), vec3(1.0, 0.95, 0.85), smoothstep(0.0, 0.4, sunHeight));
@@ -1488,7 +1695,7 @@ void main() {
         if (ndotl > 0.0 && viewDist < 36.0 && sunAmount > 0.01) {
             vec3 sn, sp;
 
-            if (rmDda(vWorldPos + normal * 0.05, traceSun, 24.0, sn, sp)) {
+            if (rmDda(vWorldPos + faceNormal * 0.08, traceSun, 36.0, sn, sp)) {
                 sunShadow = mix(uShadowFactor, 1.0, smoothstep(28.0, 38.0, viewDist));
             }
         }
@@ -1500,25 +1707,22 @@ void main() {
 
 		color = texColor * (ambient + direct * mix(1.0, vertexAo, 0.8) + indirect);
 
+        float dayF = smoothstep(-0.15, 0.25, sunDir.y);
+        
+        vec3 skyBehind = mix(vec3(0.20, 0.22, 0.26), vec3(0.86, 0.89, 0.93), dayF);
+
         float dayAmount = smoothstep(-0.12, 0.22, sunDir.y);
         float maxRenderDist = 74.0;
         float distNorm = clamp(viewDist / maxRenderDist, 0.0, 1.0);
         float fogAmt = smoothstep(0.18, 1.0, distNorm);
+        
         fogAmt = fogAmt * fogAmt * (3.0 - 2.0 * fogAmt);
 
-        float sunForward = max(dot(viewDir, normalize(sunDir)), 0.0);
-        float sunsetMask = exp(-sunDir.y * sunDir.y * 18.0) * smoothstep(-0.28, -0.12, sunDir.y);
-
-        vec3 dayHorizon   = uHorizonColor;
-        vec3 nightHorizon = vec3(0.006, 0.012, 0.028);
-        vec3 baseHorizon  = mix(nightHorizon, dayHorizon, dayAmount);
-        vec3 fogColor = mix(baseHorizon, vec3(1.15, 0.52, 0.20), sunsetMask * pow(sunForward, 3.0) * 0.55);
-
-        color = mix(color, fogColor, fogAmt);
+        color = mix(color, skyBehind, fogAmt);
 
         float expFog = 1.0 - exp(-pow(viewDist * uFogDensity, 2.0));
 
-        color = mix(color, fogColor, clamp(expFog, 0.0, 1.0));
+        color = mix(color, skyBehind, clamp(expFog, 0.0, 1.0));
 	}
 
 	if (vFace == 6u) {

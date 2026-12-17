@@ -2072,6 +2072,7 @@ int main() {
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
 	glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+	glfwWindowHint(GLFW_DOUBLEBUFFER, GLFW_TRUE);
 
 	std::cout << "STARTUP: Window hints made\n" << std::flush;
 
@@ -2086,6 +2087,8 @@ int main() {
 	}
 
 	glfwMakeContextCurrent(window);
+
+	glfwSwapInterval(1);
 
 	std::cout << "STARTUP: Made window context current\n" << std::flush;
 
@@ -2333,6 +2336,8 @@ int main() {
     glBindVertexArray(0);
 
     GLuint sceneFbo, sceneTex, sceneDepthTex, sceneNormalTex;
+    GLuint prevDepthTex = 0;
+    GLuint prevPrevDepthTex = 0;
 
     glGenFramebuffers(1, &sceneFbo);
     glGenTextures(1, &sceneTex);
@@ -2358,6 +2363,23 @@ int main() {
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+	glGenTextures(1, &prevPrevDepthTex);
+	
+	glBindTexture(GL_TEXTURE_2D, prevPrevDepthTex);
+	
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, pastWidth, pastHeight, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+	
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+	glGenTextures(1, &prevDepthTex);
+
+	glBindTexture(GL_TEXTURE_2D, prevDepthTex);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, pastWidth, pastHeight, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 
 	glBindFramebuffer(GL_FRAMEBUFFER, sceneFbo);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sceneTex, 0);
@@ -2702,6 +2724,14 @@ int main() {
 	GLint motionBlurLoc = glGetUniformLocation(shaderProgram, "uMotionBlurScale");
 	GLint fogDensityLoc = glGetUniformLocation(shaderProgram, "uFogDensity");
 	GLint shadowSunDirLoc = glGetUniformLocation(shaderProgram, "uShadowSunDir");
+	GLint prevDepthLoc = glGetUniformLocation(shaderProgram, "uPrevDepth");
+	GLint prevPrevViewProjLoc = glGetUniformLocation(shaderProgram, "prevPrevViewProj");
+	GLint accumPrevLoc = glGetUniformLocation(shaderProgram, "uAccumPrev");
+	GLint prevPrevDepthLoc = glGetUniformLocation(shaderProgram, "uPrevPrevDepth");
+	GLint uVpALoc = glGetUniformLocation(shaderProgram, "uVpA");
+	GLint uVpBLoc = glGetUniformLocation(shaderProgram, "uVpB");
+	GLint uVpFLoc = glGetUniformLocation(shaderProgram, "uVpF");
+	GLint uPhaseLoc = glGetUniformLocation(shaderProgram, "uPhase");
 
     std::cout << "STARTUP: Made LOOKUP locations for glUniform\n" << std::flush;
 
@@ -2713,8 +2743,113 @@ int main() {
 	GLint giOriginsCLoc = glGetUniformLocation(computeProgram, "giOrigins");
 	GLint giVoxelSizesCLoc = glGetUniformLocation(computeProgram, "giVoxelSizes");
 	GLint fillPassLoc = glGetUniformLocation(computeProgram, "uFillPass");
+	GLint uCamPosLoc = glGetUniformLocation(computeProgram, "uCamPos");
+	GLint uCamFrontLoc = glGetUniformLocation(computeProgram, "uCamFront");
+	GLint uHeightLoc = glGetUniformLocation(computeProgram, "uHeight");
+	GLint uInvVpLoc = glGetUniformLocation(computeProgram, "uInvVp");
+	GLint uSunDirLoc = glGetUniformLocation(computeProgram, "uSunDir");
+	GLint uHmOriginLoc = glGetUniformLocation(computeProgram, "uHmOrigin");
+	GLint uHmSizeLoc = glGetUniformLocation(computeProgram, "uHmSize");
+	GLint uFroxelDimLoc = glGetUniformLocation(computeProgram, "uFroxelDim");
+	GLint uFroxelPassLoc = glGetUniformLocation(computeProgram, "uFroxelPass");
+	GLint uFroxelLoc = glGetUniformLocation(shaderProgram, "uFroxel");
+	GLint uDensityLoc = glGetUniformLocation(computeProgram, "uDensity");
+	GLint uScatterLoc = glGetUniformLocation(computeProgram, "uScatter");
+	GLint uFroxIntLoc = glGetUniformLocation(shaderProgram, "uFroxInt");
 
     std::cout << "STARTUP: Made Compute LOOKUP Locations.\n" << std::flush;
+
+    const int frx = 64;
+    const int fry = 36;
+    const int frz = 32;
+    const int hm = chunkSize * (renderRadius * 2 + 1);
+
+    GLuint froxelTex = 0;
+    GLuint heightTex = 0;
+    GLuint froxIntTex = 0;
+
+    glGenTextures(1, &froxelTex);
+    glGenTextures(1, &heightTex);
+
+    glBindTexture(GL_TEXTURE_3D, froxelTex);
+
+    glTexStorage3D(GL_TEXTURE_3D, 1, GL_RGBA16F, frx, fry, frz);
+
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+
+    glBindTexture(GL_TEXTURE_2D, heightTex);
+
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, hm, hm);
+
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    glGenTextures(1, &froxIntTex);
+	
+	glBindTexture(GL_TEXTURE_3D, froxIntTex);
+	
+	glTexStorage3D(GL_TEXTURE_3D, 1, GL_RGBA16F, frx, fry, frz);
+	
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+
+    std::vector<float> heightData((size_t)hm * hm, -1.0e9f);
+
+    int hmOriginX = 0;
+    int hmOriginZ = 0;
+
+    bool hmReady = false;
+    bool froxelDebug = false;
+    bool litHistoryReady = false;
+
+    auto rebuildHeightMap = [&]() {
+    	auto fdiv = [](int a, int b) {
+    		return a >= 0 ? a / b : -((-a + b - 1) / b);
+    	};
+
+    	for (int z = 0; z < hm; z++) {
+    		for (int x = 0; x < hm; x++) {
+    			int wx = hmOriginX + x;
+    			int wz = hmOriginZ + z;
+    			int cx = floorDiv(wx, chunkSize);
+    			int cz = floorDiv(wz, chunkSize);
+    			int lx = wx - cx * chunkSize;
+    			int lz = wz - cz * chunkSize;
+
+    			float top = -1.0e9f;
+
+    			for (int cy = chunksPerColumn - 1; cy >= 0 && top < -1.0e8f; cy--) {
+    				auto it = chunks.find(chunkKey(cx, cy, cz));
+    				if (it == chunks.end()) continue;
+
+    				const Chunk& c = it->second;
+
+    				for (int ly = chunkSize - 1; ly >= 0; ly--) {
+    					if (isSolid(c, lx, ly, lz)) {
+    						top = (float)(cy * chunkSize + ly + 1);
+
+    						break;
+    					}
+    				}
+    			}
+
+    			heightData[(size_t)z * hm + x] = top;
+    		}
+    	}
+
+    	glBindTexture(GL_TEXTURE_2D, heightTex);
+
+    	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, hm, hm, GL_RED, GL_FLOAT, heightData.data());
+    };
 
 	double time = 0;
 	double lastFrame = 0;
@@ -2806,11 +2941,15 @@ int main() {
 	std::vector<uint64_t> newlyAdded;
 	std::unordered_set<uint64_t> uploadFailed;
 
+	bool chunkDataChanged = false;
+
 	auto rebuildChunks = [&]() {
 		desired.clear();
 		newlyAdded.clear();
 		uploadFailed.clear();
 		desired.reserve((renderRadius * 2 + 1) * (renderRadius * 2 + 1) * chunksPerColumn);
+
+		chunkDataChanged = false;
 
 		int buildsThisCall = 0;
 		int colsThisCall = 0;
@@ -2830,6 +2969,7 @@ int main() {
 				freeSlot(it->first);
 
 				it = chunks.erase(it);
+				chunkDataChanged = true;
 			} else {
 				++it;
 			}
@@ -2872,6 +3012,8 @@ int main() {
 						empty.hasAnySolid = false;
 
 						chunks.emplace(k, empty);
+
+						chunkDataChanged = true;
 						
 						allocSlot(k);
 						
@@ -2881,6 +3023,8 @@ int main() {
 					}
 
 					chunks.emplace(k, makeChunkFromGrid(cx, cy, cz, grid));
+
+					chunkDataChanged = true;
 					
 					allocSlot(k);
 					
@@ -2980,6 +3124,9 @@ int main() {
 	chunksNeedUpdate = false;
 
 	rebuildChunks();
+
+	uploadVoxelTbo();
+	uploadBrickTbo();
 
 	std::cout << "STARTUP: After initial rebuildChunks();\n" << "Chunks: " << chunks.size() << '\n' << "Meshes: " << meshCache.size() << '\n' << "Commands: " << commands.size() << '\n' << std::flush;
 
@@ -3151,7 +3298,6 @@ int main() {
 		static GLuint total = 0;
 		static GLuint triangles = 0;
 
-
 		float deltaTime = static_cast<float>(time - lastFrame);
 
 		lastFrame = time;
@@ -3170,6 +3316,8 @@ int main() {
 		bool lmbDown = glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
 		bool rmbDown = glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
 
+		bool blockEdited = false;
+
 		if (isCameraRotateable) {
 
 			hasHightlight = raycastVoxel(chunks, camPos, camFront, 6.0f, highlightHit, highlightNormal, highlightPlace);
@@ -3179,12 +3327,16 @@ int main() {
 					editVoxel(chunks, meshCache, highlightHit, 0);
 
 					chunksNeedUpdate = true;
+
+					blockEdited = true;
 				}
 
 				if (rmbDown && !rmbWasDown && !blockOverlapsPlayer(camPos, highlightPlace)) {
 					editVoxel(chunks, meshCache, highlightPlace, 1);
 
 					chunksNeedUpdate = true;
+
+					blockEdited = true;
 				}
 			}
 		}
@@ -3295,6 +3447,15 @@ int main() {
 
 		gWasDown = gDown;
 
+		static bool fWasDown = false;
+
+		bool fDown = glfwGetKey(window, GLFW_KEY_F) == GLFW_PRESS;
+		if (fDown && !fWasDown) {
+			froxelDebug = !froxelDebug;
+		}
+
+		fWasDown = fDown;
+
 		static int frameSubIdx = 0;
 
 		bool isGeneratedFrame = ggtuEnabled && (frameGenAmount > 1) && (frameSubIdx > 0);
@@ -3308,6 +3469,7 @@ int main() {
 		glm::mat4 currBaseVp = baseProjection * view;
 
 		static glm::mat4 prevVp = currBaseVp;
+		static glm::mat4 prevPrevVp = currBaseVp;
 		static glm::mat4 prevBaseVp = baseProjection * view;
 
 		glm::mat4 model(1.0f);
@@ -3318,6 +3480,7 @@ int main() {
 
 		glUniformMatrix4fv(viewProjLoc, 1, GL_FALSE, glm::value_ptr(currVp));
 		glUniformMatrix4fv(prevViewProjLoc, 1, GL_FALSE, glm::value_ptr(prevVp));
+		glUniformMatrix4fv(prevPrevViewProjLoc, 1, GL_FALSE, glm::value_ptr(prevPrevVp));
 
 		glUniform2f(internalTexelLoc, 1.0f / static_cast<float>(pastWidth), 1.0f / static_cast<float>(pastHeight));
 
@@ -3329,7 +3492,7 @@ int main() {
 			accumFrame++;
 		}
 
-		float blend = 1.0f;
+		float blend = 0.12f;
 
 		static int lightingMode = 0;
 
@@ -3409,19 +3572,24 @@ int main() {
 			playerChunkY = newChunkY;
 			playerChunkZ = newChunkZ;
 
+			bool chunkCoordinatesChanged = newChunkX != lastTboChunkX || newChunkY != lastTboChunkY || newChunkZ != lastTboChunkZ;
+
 		    rebuildChunks();
+			if (chunkDataChanged || blockEdited || chunkCoordinatesChanged) {
+				if (chunkDataChanged || blockEdited) {
+					giDirty = true;
+				}
 
-		    uploadVoxelTbo();
-		    uploadBrickTbo();
+		    	uploadVoxelTbo();
+		    	uploadBrickTbo();
 
-		    std::vector<svoNodeCpu> currentSvo = buildCpuSvo(chunks, playerChunkX, playerChunkY, playerChunkZ);
-		    if (!currentSvo.empty()) {
-		        glBindBuffer(GL_SHADER_STORAGE_BUFFER, svoSsbo);
-		        glBufferData(GL_SHADER_STORAGE_BUFFER, currentSvo.size() * sizeof(svoNodeCpu), currentSvo.data(), GL_DYNAMIC_DRAW);
-		        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-		    }
-
-		    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+		    	std::vector<svoNodeCpu> currentSvo = buildCpuSvo(chunks, playerChunkX, playerChunkY, playerChunkZ);
+		    	if (!currentSvo.empty()) {
+		    	    glBindBuffer(GL_SHADER_STORAGE_BUFFER, svoSsbo);
+		    	    glBufferData(GL_SHADER_STORAGE_BUFFER, currentSvo.size() * sizeof(svoNodeCpu), currentSvo.data(), GL_DYNAMIC_DRAW);
+		    	    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+		    	}
+			}
 
 			lastTboChunkX = newChunkX;
 			lastTboChunkZ = newChunkZ;
@@ -3434,6 +3602,16 @@ int main() {
 
 		if (tabDown && !tabWasDown) {
 			lightingMode = (lightingMode + 1) % 2;
+			if (lightingMode == 1) {
+				for (int i = 0; i < 2; i++) {
+					glBindFramebuffer(GL_FRAMEBUFFER, accumFbo[i]);
+
+					glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+					glClear(GL_COLOR_BUFFER_BIT);
+				}
+
+				glBindFramebuffer(GL_FRAMEBUFFER, 0);
+			}
 
 			accumFrame = 0;
 			accumIdx = 0;
@@ -3745,42 +3923,60 @@ int main() {
 			glm::mat4 blendIdentity(1.0f);
 
 			if (lightingMode == 1) {
-				glBindFramebuffer(GL_FRAMEBUFFER, rayFbo);
+		    
+		    	int wantOx = (playerChunkX - renderRadius) * chunkSize;
+		    	int wantOz = (playerChunkZ - renderRadius) * chunkSize;
+		    	if (!hmReady || wantOx != hmOriginX || wantOz != hmOriginZ) {
+		    	    hmOriginX = wantOx; 
+		    	    hmOriginZ = wantOz;
+		    	    
+		    	    rebuildHeightMap();
+		    	    
+		    	    hmReady = true;
+		    	}
+		    	
+		    	glUseProgram(computeProgram);
+		    	
+		    	glBindImageTexture(5, froxelTex, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+		    	
+		    	glActiveTexture(GL_TEXTURE15);
+		    	glBindTexture(GL_TEXTURE_2D, heightTex);
+		    	glUniform1i(uHeightLoc, 15);
+		    	
+		    	glUniformMatrix4fv(uInvVpLoc, 1, GL_FALSE, glm::value_ptr(invVp));
+		    	
+		    	glUniform3f(uCamPosLoc, camPos.x, camPos.y, camPos.z);
+		    	glUniform3f(uCamFrontLoc, camFront.x, camFront.y, camFront.z);
+		    	glUniform3f(uSunDirLoc, sunDir.x, sunDir.y, sunDir.z);
+		    	
+		    	glUniform2f(uHmOriginLoc, (float)hmOriginX, (float)hmOriginZ);
+		    	
+		    	glUniform1f(uHmSizeLoc, (float)hm);
+		    	
+		    	glUniform3f(uFroxelDimLoc, (float)frx, (float)fry, (float)frz);
+		    	
+		    	glUniform1i(uFroxelPassLoc, 1);
+		    	
+		    	glDispatchCompute(frx / 4, fry / 4, frz / 4);
 
-				glViewport(0, 0, rayW, rayH);
+		    	glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
 
-				glDisable(GL_DEPTH_TEST);
-
-				glUseProgram(shaderProgram);
-
-				glUniform1i(uModeLoc, 14);
-
-				glUniformMatrix4fv(mvpLoc, 1, GL_FALSE, glm::value_ptr(blendIdentity));
-
-				glActiveTexture(GL_TEXTURE5);
-
-				glBindTexture(GL_TEXTURE_2D, sceneDepthTex);
-
-				glUniform1i(sceneDepthLoc, 5);
-
-				glActiveTexture(GL_TEXTURE3);
-
-				glBindTexture(GL_TEXTURE_2D, sceneTex);
-
-				glUniform1i(uSceneLoc, 3);
-
-				glBindVertexArray(fsQuadVao);
-
-				glBindBuffer(GL_ARRAY_BUFFER, fsQuadVbo);
-
-				glDrawArrays(GL_TRIANGLES, 0, 6);
-
-				glBindVertexArray(0);
-
-				glEnable(GL_DEPTH_TEST);
+		    	glUniform1i(uFroxelPassLoc, 2);
+				glUniform1f(uDensityLoc, 0.002f);
+				glUniform1f(uScatterLoc, 0.6f);
+				
+				glBindImageTexture(6, froxIntTex, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+				
+				glDispatchCompute(frx / 4, fry / 4, 1);
+				
+				glUniform1i(uFroxelPassLoc, 0);
+						    	
+		    	glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+		    	
+		    	glUseProgram(shaderProgram);
 			}
 
-			 if (lightingMode == 1) {
+			if (lightingMode == 1) {
 				glBindFramebuffer(GL_FRAMEBUFFER, aoFbo);
 				glViewport(0, 0, aoW0, aoH0);
 
@@ -3849,6 +4045,10 @@ int main() {
 			glViewport(0, 0, pastWidth, pastHeight);
 
 			glUniform1i(uModeLoc, 4);
+
+			glActiveTexture(GL_TEXTURE16);
+			glBindTexture(GL_TEXTURE_3D, froxIntTex);
+			glUniform1i(uFroxIntLoc, 16);
 
 			glActiveTexture(GL_TEXTURE10);
 			glBindTexture(GL_TEXTURE_2D, rayTex);
@@ -3993,15 +4193,50 @@ int main() {
 		glDisable(GL_DEPTH_TEST);
 
 		glUseProgram(shaderProgram);
-		glUniform1i(uModeLoc, isGeneratedFrame ? 13 : 5);
+		glUniform1i(uModeLoc, froxelDebug ? 14 : ((isGeneratedFrame && lightingMode == 1) ? 15 : 5));
+		glActiveTexture(GL_TEXTURE11);
+		glBindTexture(GL_TEXTURE_3D, froxelTex);
+		glUniform1i(uFroxelLoc, 11);
+
+		glActiveTexture(GL_TEXTURE16);
+		glBindTexture(GL_TEXTURE_3D, froxIntTex);
+		glUniform1i(uFroxIntLoc, 16);
+
+		if (isGeneratedFrame) {
+			int genIdx = (frameSubIdx + frameGenAmount - 1) % frameGenAmount;
+
+			float ph = (float)genIdx / (float)frameGenAmount;
+
+			glUniformMatrix4fv(uVpALoc, 1, GL_FALSE, glm::value_ptr(prevPrevVp));
+			glUniformMatrix4fv(uVpBLoc, 1, GL_FALSE, glm::value_ptr(prevVp));
+
+			glm::mat4 vpF = prevPrevVp + (prevVp - prevPrevVp) * ph;
+
+			glUniformMatrix4fv(uVpFLoc, 1, GL_FALSE, glm::value_ptr(vpF));
+
+			glUniform1f(uPhaseLoc, ph);
+		}
+
 		glUniformMatrix4fv(invViewProjLoc, 1, GL_FALSE, glm::value_ptr(invVp));
+
+		glActiveTexture(GL_TEXTURE12);
+		glBindTexture(GL_TEXTURE_2D, prevDepthTex);
+		glUniform1i(prevDepthLoc, 12);
+
+		glActiveTexture(GL_TEXTURE13);
+		glBindTexture(GL_TEXTURE_2D, accumTex[1 - accumIdx]);
+		glUniform1i(accumPrevLoc, 13);
+
+		glActiveTexture(GL_TEXTURE14);
+		glBindTexture(GL_TEXTURE_2D, prevPrevDepthTex);
+		glUniform1i(prevPrevDepthLoc, 14);
 
 		glActiveTexture(GL_TEXTURE4);
 		glBindTexture(GL_TEXTURE_2D, sceneDepthTex);
 		glUniform1i(sceneDepthLoc, 4);
 
 		glActiveTexture(GL_TEXTURE3);
-		glBindTexture(GL_TEXTURE_2D, accumTex[accumIdx]);
+		glBindTexture(GL_TEXTURE_2D, lightingMode == 0 ? sceneTex : accumTex[accumIdx]);
 		glUniform1i(uAccumLoc, 3);
 
 		glActiveTexture(GL_TEXTURE5);
@@ -4024,7 +4259,13 @@ int main() {
 		glDrawArrays(GL_TRIANGLES, 0, 6);
 
 		if (!isGeneratedFrame) {
+			prevPrevVp = prevVp;
 			prevVp = currBaseVp;
+
+			if (lightingMode == 1) litHistoryReady = true;
+
+			glCopyImageSubData(prevDepthTex, GL_TEXTURE_2D, 0, 0, 0, 0, prevPrevDepthTex, GL_TEXTURE_2D, 0, 0, 0, 0, pastWidth, pastHeight, 1);
+			glCopyImageSubData(sceneDepthTex, GL_TEXTURE_2D, 0, 0, 0, 0, prevDepthTex, GL_TEXTURE_2D, 0, 0, 0, 0, pastWidth, pastHeight, 1);
 		}
 
 		glUniform1i(uModeLoc, 1);
